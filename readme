@@ -1,0 +1,25 @@
+选择的 conda 环境（Python 3.11，与本仓库脚本一致）：
+  conda activate artiq0313
+  解释器路径示例：D:\yangyuanming\conda\envs\artiq0313\python.exe
+
+使用 python 环境中的 pylablib 包来做操作，重点是 andor sdk 2。
+
+可以参考的资源：
+https://pylablib.readthedocs.io/en/stable/devices/Andor.html#andor-sdk-2
+
+命令行示例：
+  conda activate artiq0313
+  pip install -r requirements.txt
+  python basic_ccd.py --list-only
+  python basic_ccd.py --exposure 0.05 --out snap.npy
+
+图形界面（PyQt5 + pyqtgraph）：
+  python ccd_ui.py
+
+触发/采集两维独立：「触发」int/ext；「采集」single（单帧+视频）或 kinetic（仅 exp_ext）。
+exp_ext：触发 ext + 采集 kinetic，填 RID 与 N；采满后批量读出 exp_ext_stack.npy。视频/单帧勿在 kinetic 下使用。
+
+预设参数（JSON）：默认目录 D:\yangyuanming\ccd_new\config ，在界面「预设 JSON」中保存/加载。
+
+若 DLL 不在默认路径，可加：--dll "C:\Program Files\Andor SDK"
+或设置环境变量 ANDOR_SDK2_DLL_DIR；界面里也可填写「DLL 目录」。

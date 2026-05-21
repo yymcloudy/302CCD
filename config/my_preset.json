@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "connection": {
+    "dll_dir": "",
+    "camera_idx": 0,
+    "temperature_c": -70.0,
+    "fan": "full"
+  },
+  "roi": {
+    "hstart": 1,
+    "hend": 512,
+    "vstart": 1,
+    "vend": 510,
+    "hbin": 1,
+    "vbin": 1
+  },
+  "acquisition": {
+    "exposure_s": 0.05,
+    "amp_mode": null,
+    "em_gain": 1,
+    "em_advanced": false,
+    "shutter": "open",
+    "trigger": "int"
+  },
+  "video": {
+    "interval_ms": 100
+  },
+  "display": {
+    "auto_levels": true,
+    "level_black": 0.0,
+    "level_white": 4096.0,
+    "gamma": 1.0
+  }
+}
