@@ -15,11 +15,13 @@
     "vbin": 1
   },
   "acquisition": {
-    "exposure_s": 0.002,
+    "exposure_s": 0.001,
     "amp_mode": null,
     "em_gain": 289,
     "em_advanced": true,
     "shutter": "open",
+    "trigger_src": "int",
+    "acq_mode": "single",
     "trigger": "int"
   },
   "video": {

@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CCD Shots Viewer</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #171a22;
+      --border: #2a3140;
+      --text: #e8ecf3;
+      --muted: #9aa4b8;
+      --accent: #4da3ff;
+      --accent-soft: rgba(77, 163, 255, 0.15);
+      --warn: #ffb454;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: rgba(15, 17, 23, 0.95);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 20px;
+    }
+    h1 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
+    .meta { color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      align-items: center;
+      margin-top: 12px;
+    }
+    .control {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 14px;
+    }
+    select {
+      min-width: 180px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+    }
+    input[type="range"] { width: 180px; }
+    input[type="number"] {
+      width: 72px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+    }
+    button {
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    main {
+      padding: 18px 20px 28px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 360px;
+      gap: 18px;
+    }
+    @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .grid { display: grid; gap: 10px; }
+    .shot-card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      background: #0b0d12;
+      cursor: pointer;
+    }
+    .shot-card:hover { border-color: var(--accent); }
+    .shot-card.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+    .shot-card img {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: #000;
+      min-height: 48px;
+    }
+    .shot-label {
+      padding: 6px 8px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .side-title { font-size: 14px; font-weight: 600; margin: 0 0 10px; }
+    canvas {
+      width: 100%;
+      height: 220px;
+      display: block;
+      background: #0b0d12;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .stats { margin-top: 12px; font-size: 13px; color: var(--muted); line-height: 1.6; }
+    .stats strong { color: var(--text); }
+    .summary-img {
+      width: 100%;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      margin-top: 10px;
+      display: block;
+      min-height: 40px;
+      background: #0b0d12;
+    }
+    .empty, .loading { color: var(--muted); padding: 24px; text-align: center; }
+    .status-warn { color: var(--warn); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>CCD Shots Viewer</h1>
+    <div class="meta" id="meta">正在加载…</div>
+    <div class="controls">
+      <label class="control">
+        数据集
+        <select id="datasetSelect"></select>
+      </label>
+      <label class="control">
+        显示 config
+        <select id="configSelect"></select>
+      </label>
+      <button id="refreshBtn" type="button">刷新</button>
+      <label class="control">
+        列数
+        <input type="range" id="colsRange" min="1" max="20" value="10" />
+        <input type="number" id="colsInput" min="1" max="20" value="10" />
+      </label>
+      <label class="control">
+        shot
+        <input type="number" id="shotInput" min="0" value="0" />
+        <span id="shotMax"></span>
+      </label>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <div class="grid" id="grid"><div class="empty">请选择数据集</div></div>
+    </section>
+    <aside class="panel">
+      <div class="side-title">Shot 统计</div>
+      <canvas id="lineChart" width="320" height="220"></canvas>
+      <div class="stats" id="sideStats">暂无数据</div>
+      <div class="side-title" style="margin-top:16px;">平均图像</div>
+      <img id="meanImg" class="summary-img" alt="mean" />
+      <div class="side-title" style="margin-top:16px;">标准差图像</div>
+      <img id="stdImg" class="summary-img" alt="std" />
+    </aside>
+  </main>
+
+  <script>
+    const datasetSelect = document.getElementById("datasetSelect");
+    const configSelect = document.getElementById("configSelect");
+    const refreshBtn = document.getElementById("refreshBtn");
+    const grid = document.getElementById("grid");
+    const colsRange = document.getElementById("colsRange");
+    const colsInput = document.getElementById("colsInput");
+    const shotInput = document.getElementById("shotInput");
+    const shotMax = document.getElementById("shotMax");
+    const meta = document.getElementById("meta");
+    const sideStats = document.getElementById("sideStats");
+    const lineChart = document.getElementById("lineChart");
+    const meanImg = document.getElementById("meanImg");
+    const stdImg = document.getElementById("stdImg");
+    const ctx = lineChart.getContext("2d");
+
+    let DATA = null;
+    let selected = 0;
+    let currentDataset = "";
+    let currentConfig = "";
+
+    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+    async function fetchJson(url) {
+      const resp = await fetch(url);
+      const payload = await resp.json();
+      if (!resp.ok) throw new Error(payload.error || resp.statusText);
+      return payload;
+    }
+
+    function configQuery() {
+      return `config=${encodeURIComponent(currentConfig)}`;
+    }
+
+    function displayText(info) {
+      const d = info.display || {};
+      if (d.auto_levels) return "显示: 自动拉伸";
+      return `显示: 黑 ${d.level_black} / 白 ${d.level_white} / γ ${d.gamma} (${d.config_name})`;
+    }
+
+    async function loadConfigs() {
+      const payload = await fetchJson("/api/configs");
+      configSelect.innerHTML = "";
+      for (const item of payload.configs) {
+        const opt = document.createElement("option");
+        opt.value = item.name;
+        const d = item.display;
+        const label = d.auto_levels
+          ? `${item.name} (自动)`
+          : `${item.name} (${d.level_black}-${d.level_white})`;
+        opt.textContent = label;
+        configSelect.appendChild(opt);
+      }
+      currentConfig = payload.default || (payload.configs[0] && payload.configs[0].name) || "";
+      configSelect.value = currentConfig;
+    }
+
+    async function loadDatasetList(selectName) {
+      await loadConfigs();
+      const payload = await fetchJson("/api/datasets");
+      datasetSelect.innerHTML = "";
+      if (!payload.datasets.length) {
+        datasetSelect.innerHTML = `<option value="">（无数据）</option>`;
+        meta.textContent = "raw_data 下未找到 exp_ext_stack.npy";
+        return;
+      }
+      for (const item of payload.datasets) {
+        const opt = document.createElement("option");
+        opt.value = item.name;
+        const n = item.nshots || (item.shape ? item.shape[0] : "?");
+        opt.textContent = `${item.name} (${n} shots)`;
+        datasetSelect.appendChild(opt);
+      }
+      const target = selectName && payload.datasets.some(d => d.name === selectName)
+        ? selectName
+        : payload.datasets[0].name;
+      datasetSelect.value = target;
+      await loadDataset(target);
+    }
+
+    async function loadDataset(name) {
+      if (!name || !currentConfig) return;
+      currentDataset = name;
+      grid.innerHTML = `<div class="loading">加载 ${name} …</div>`;
+      DATA = await fetchJson(`/api/dataset/${encodeURIComponent(name)}/info?${configQuery()}`);
+      selected = 0;
+      renderMeta();
+      renderGrid();
+      selectShot(0);
+      renderSummaryImages();
+    }
+
+    function renderMeta() {
+      const m = DATA.meta || {};
+      meta.textContent = [
+        `目录: ${DATA.data_dir}`,
+        `shots: ${DATA.nshots}`,
+        `shape: ${DATA.shape.join(" × ")}`,
+        displayText(DATA),
+      ].join(" · ");
+      shotInput.max = DATA.nshots - 1;
+      shotMax.textContent = `/ ${DATA.nshots - 1}`;
+      colsRange.max = DATA.nshots;
+      colsInput.max = DATA.nshots;
+    }
+
+    function shotUrl(i) {
+      return `/api/dataset/${encodeURIComponent(currentDataset)}/shot/${i}.png?${configQuery()}`;
+    }
+
+    function renderGrid() {
+      const cols = clamp(parseInt(colsInput.value || "1", 10), 1, DATA.nshots);
+      colsInput.value = cols;
+      colsRange.value = cols;
+      grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+      grid.innerHTML = "";
+      for (let i = 0; i < DATA.nshots; i++) {
+        const card = document.createElement("div");
+        card.className = "shot-card" + (i === selected ? " selected" : "");
+        card.innerHTML = `
+          <img src="${shotUrl(i)}" alt="shot ${i}" loading="lazy" />
+          <div class="shot-label">
+            <span>shot ${i}</span>
+            <span>mean ${DATA.stats.per_shot_mean[i].toFixed(1)}</span>
+          </div>`;
+        card.addEventListener("click", () => selectShot(i));
+        grid.appendChild(card);
+      }
+    }
+
+    function selectShot(i) {
+      selected = clamp(i, 0, DATA.nshots - 1);
+      shotInput.value = selected;
+      document.querySelectorAll(".shot-card").forEach((el, idx) => {
+        el.classList.toggle("selected", idx === selected);
+      });
+      renderSideStats();
+      drawChart();
+    }
+
+    function renderSideStats() {
+      const s = DATA.stats;
+      sideStats.innerHTML = `
+        当前 <strong>shot ${selected}</strong><br/>
+        mean: <strong>${s.per_shot_mean[selected].toFixed(2)}</strong><br/>
+        sum: <strong>${s.per_shot_sum[selected].toFixed(0)}</strong><br/>
+        max: <strong>${s.per_shot_max[selected].toFixed(0)}</strong>
+      `;
+    }
+
+    function drawChart() {
+      const w = lineChart.width, h = lineChart.height;
+      ctx.clearRect(0, 0, w, h);
+      const vals = DATA.stats.per_shot_mean;
+      const n = vals.length;
+      const minV = Math.min(...vals), maxV = Math.max(...vals);
+      const pad = 24, plotW = w - pad * 2, plotH = h - pad * 2;
+      ctx.strokeStyle = "#2a3140";
+      ctx.beginPath();
+      ctx.moveTo(pad, pad); ctx.lineTo(pad, h - pad); ctx.lineTo(w - pad, h - pad); ctx.stroke();
+      ctx.strokeStyle = "#4da3ff";
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const x = pad + (n <= 1 ? 0 : i / (n - 1) * plotW);
+        const y = h - pad - (vals[i] - minV) / (maxV - minV || 1) * plotH;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    function renderSummaryImages() {
+      const base = `/api/dataset/${encodeURIComponent(currentDataset)}/summary`;
+      const q = `?${configQuery()}&t=${Date.now()}`;
+      meanImg.src = `${base}/mean.png${q}`;
+      stdImg.src = `${base}/std.png${q}`;
+    }
+
+    datasetSelect.addEventListener("change", () => loadDataset(datasetSelect.value));
+    configSelect.addEventListener("change", () => {
+      currentConfig = configSelect.value;
+      if (currentDataset) loadDataset(currentDataset);
+    });
+    refreshBtn.addEventListener("click", () => loadDatasetList(currentDataset));
+    colsRange.addEventListener("input", () => { colsInput.value = colsRange.value; if (DATA) renderGrid(); });
+    colsInput.addEventListener("change", () => {
+      colsInput.value = clamp(parseInt(colsInput.value || "1", 10), 1, DATA ? DATA.nshots : 20);
+      colsRange.value = colsInput.value;
+      if (DATA) renderGrid();
+    });
+    shotInput.addEventListener("change", () => { if (DATA) selectShot(parseInt(shotInput.value || "0", 10)); });
+
+    loadDatasetList().catch(err => {
+      meta.innerHTML = `<span class="status-warn">加载失败: ${err.message}</span>`;
+    });
+  </script>
+</body>
+</html>

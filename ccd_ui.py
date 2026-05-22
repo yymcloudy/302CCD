@@ -21,6 +21,52 @@ CCD_PRESET_DIR = Path(r"D:\yangyuanming\ccd_new\config")
 CCD_RAW_DATA_ROOT = Path(r"D:\yangyuanming\ccd_new\raw_data")
 PRESET_SCHEMA_VERSION = 1
 
+# 界面浅色主题（Fusion + 自定义 QSS）
+YOMI_STYLESHEET = """
+QMainWindow, QWidget { background-color: #f0f3f7; color: #1f2933; }
+QScrollArea { border: none; background: transparent; }
+QGroupBox {
+    font-weight: 600;
+    border: 1px solid #c8d3e0;
+    border-radius: 8px;
+    margin-top: 14px;
+    padding: 12px 10px 10px 10px;
+    background-color: #fafcfe;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 6px;
+    color: #3d5a80;
+}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+    background-color: #ffffff;
+    border: 1px solid #c5d0dc;
+    border-radius: 5px;
+    padding: 3px 6px;
+    min-height: 22px;
+}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
+    border: 1px solid #6ba3d6;
+}
+QPushButton {
+    background-color: #e8f0f8;
+    border: 1px solid #b8c9dc;
+    border-radius: 6px;
+    padding: 6px 12px;
+    color: #1f2933;
+}
+QPushButton:hover { background-color: #d6e6f5; }
+QPushButton:pressed { background-color: #c5d9ec; }
+QPushButton:checked {
+    background-color: #4a7ab8;
+    color: #ffffff;
+    border-color: #3d6a9e;
+}
+QPushButton:disabled { background-color: #eceff3; color: #9aa5b1; }
+QStatusBar { background: #e8edf3; color: #334155; }
+"""
+
 # 连接时若未通过预设指定 amp_mode：自动选水平读出频率最接近下列 MHz 的档位（pylablib 的 hsspeed_MHz）
 INITIAL_READOUT_MHZ_TARGETS = (40.0, 35.0, 30.0)
 
@@ -188,7 +234,10 @@ class ExpExtCaptureThread(QThread):
         )
         t0 = 0
         not_acq_streak = 0
+        post_stop_streak = 0
         max_done = 0
+        # 序列已停但 frames_done 仍可能从 N-1 涨到 N；勿在 max_done<n 时立刻退出
+        post_stop_grace_ticks = 80  # 50ms × 80 ≈ 4s
         while True:
             if self._stop:
                 try:
@@ -208,16 +257,23 @@ class ExpExtCaptureThread(QThread):
                 in_prog = False
             if not in_prog:
                 not_acq_streak += 1
-                # Kinetic 结束后 GetAcquisitionProgress 常回到 0，须用 max_done
-                if max_done > 0:
+                if max_done >= n:
                     print(
-                        f"[exp_ext] 采集已停，进度曾到 {max_done}/{n} 帧（结束时读回可能为 0）",
+                        f"[exp_ext] 已采满 {max_done}/{n} 帧（序列已停）",
                         flush=True,
                     )
                     break
-                if self._stop:
+                if max_done > 0:
+                    post_stop_streak += 1
+                    if post_stop_streak >= post_stop_grace_ticks:
+                        print(
+                            f"[exp_ext] 序列已停，末帧等待超时，进度 {max_done}/{n} 帧",
+                            flush=True,
+                        )
+                        break
+                elif self._stop:
                     break
-                if t0 < 60:
+                elif t0 < 60:
                     pass
                 elif not_acq_streak >= 40:
                     print(
@@ -228,6 +284,7 @@ class ExpExtCaptureThread(QThread):
                     break
             else:
                 not_acq_streak = 0
+                post_stop_streak = 0
             t0 += 1
             if t0 % 40 == 0:
                 print(
@@ -270,24 +327,68 @@ class ExpExtCaptureThread(QThread):
         except Exception as e:
             print(f"[exp_ext] 同步帧计数失败（可忽略）: {e}", flush=True)
 
-    def _read_kinetic_stack(self, cam, n_read: int) -> np.ndarray:
-        self._sync_frame_counter(cam, n_read)
-        raw = cam.read_multiple_images(rng=(0, n_read), missing_frame="zero")
-        if raw is None:
-            raise RuntimeError("read_multiple_images 未返回数据（采集可能未就绪）")
-        arr = np.asarray(raw)
-        if arr.ndim == 2:
-            arr = arr[np.newaxis, ...]
+    def _read_kinetic_stack(
+        self, cam, n_read: int, *, n_requested: int | None = None
+    ) -> np.ndarray:
+        """
+        Kinetic 结束后 GetAcquisitionProgress 常清零；read_multiple_images 会先读 SDK 进度
+        并覆盖 _sync_frame_counter，导致 rng 被裁成空。sync 后直接 _read_frames 读缓冲。
+        """
+        n_sync = max(1, int(n_read))
+        if n_requested is not None:
+            n_sync = max(n_sync, int(n_requested))
+        self._sync_frame_counter(cam, n_sync)
+
+        arr = np.asarray([])
+        fc = getattr(cam, "_frame_counter", None)
+        if fc is not None and fc.buffer_size is not None:
+            for attempt in range(8):
+                try:
+                    trimmed = fc.trim_frames_range((0, n_sync))
+                    if trimmed is None:
+                        break
+                    rng, _skipped = trimmed
+                    if rng[0] >= rng[1]:
+                        self.msleep(50)
+                        continue
+                    print(
+                        f"[exp_ext] GetImages 直接读出 rng={rng}（第 {attempt + 1} 次）…",
+                        flush=True,
+                    )
+                    frames, _ = cam._read_frames(rng, return_info=False)
+                    fc.advance_read_frames(rng)
+                    arr = np.asarray(frames)
+                    if arr.ndim == 2:
+                        arr = arr[np.newaxis, ...]
+                    if arr.size > 0:
+                        break
+                except Exception as e:
+                    print(
+                        f"[exp_ext] GetImages 直接读出失败（第 {attempt + 1} 次）: {e}",
+                        flush=True,
+                    )
+                self.msleep(50)
+
         if arr.size == 0:
-            print(
-                "[exp_ext] rng=(0,n) 读出为空，改读全部未读帧…",
-                flush=True,
+            # SDK 进度尚未清零时，封装读仍可用
+            prog = self._frames_done(cam)
+            if prog > 0:
+                self._sync_frame_counter(cam, max(n_sync, prog))
+                print(
+                    f"[exp_ext] 直接读出为空，改 read_multiple_images(0,{max(n_sync, prog)})…",
+                    flush=True,
+                )
+                raw = cam.read_multiple_images(
+                    rng=(0, max(n_sync, prog)), missing_frame="zero"
+                )
+                if raw is not None:
+                    arr = np.asarray(raw)
+                    if arr.ndim == 2:
+                        arr = arr[np.newaxis, ...]
+        if arr.size == 0:
+            raise RuntimeError(
+                "GetImages 未返回数据（序列结束后 frames_done 可能已清零，请重试或缩短收尾延迟）"
             )
-            raw2 = cam.read_multiple_images(rng=None, missing_frame="zero")
-            if raw2 is not None:
-                arr = np.asarray(raw2)
-                if arr.ndim == 2:
-                    arr = arr[np.newaxis, ...]
         self._print_stack_info(arr, "相机批量读出后")
         return arr
 
@@ -306,6 +407,11 @@ class ExpExtCaptureThread(QThread):
                 "acquisition_mode": "kinetic",
                 "trigger": "ext",
                 "requested_nshots": requested_n,
+                "exposure_s": (
+                    float(self._exposure_getter())
+                    if self._exposure_getter is not None
+                    else None
+                ),
                 "stack_file": out_np.name,
                 "shape": list(stack.shape),
                 "dtype": str(stack.dtype),
@@ -360,7 +466,7 @@ class ExpExtCaptureThread(QThread):
                         f"[exp_ext] 开始 GetImages 批量读出 {n_done} 帧…",
                         flush=True,
                     )
-                    stack = self._read_kinetic_stack(cam, n_done)
+                    stack = self._read_kinetic_stack(cam, n_done, n_requested=n)
                 except Exception as e:
                     if err_msg is None:
                         err_msg = _exception_user_message(e)
@@ -568,8 +674,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, pg) -> None:
         super().__init__()
         self._pg = pg
-        self.setWindowTitle("Andor SDK2 — CCD")
-        self.resize(1100, 720)
+        self.setWindowTitle("yomiccd")
+        self.resize(1420, 780)
+        self.setMinimumSize(1200, 640)
+        self.setStyleSheet(YOMI_STYLESHEET)
 
         self.cam = None
         self._video_timer = QTimer(self)
@@ -588,24 +696,55 @@ class MainWindow(QtWidgets.QMainWindow):
 
         central = QtWidgets.QWidget()
         root = QtWidgets.QHBoxLayout(central)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(10)
 
-        left = QtWidgets.QVBoxLayout()
-        left.addWidget(self.grp_conn)
-        left.addWidget(self.grp_roi)
-        left.addWidget(self.grp_exp)
-        left.addWidget(self.grp_trig)
-        left.addWidget(self.grp_time)
-        left.addWidget(self.grp_actions)
-        left.addWidget(self.grp_video)
-        left.addWidget(self.grp_display)
-        left.addWidget(self.grp_preset)
-        left.addStretch()
+        # 两列控制区固定宽度，仅纵向滚动，避免左右拖动
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
 
-        right = QtWidgets.QVBoxLayout()
-        right.addWidget(self.image_view, stretch=1)
+        panel = QtWidgets.QWidget()
+        panel.setMinimumWidth(740)
+        panel_outer = QtWidgets.QVBoxLayout(panel)
+        panel_outer.setContentsMargins(4, 4, 8, 4)
+        panel_outer.setSpacing(8)
 
-        root.addLayout(left, stretch=0)
-        root.addLayout(right, stretch=1)
+        cols = QtWidgets.QHBoxLayout()
+        cols.setSpacing(12)
+        col_left = QtWidgets.QVBoxLayout()
+        col_left.setSpacing(8)
+        col_right = QtWidgets.QVBoxLayout()
+        col_right.setSpacing(8)
+        for w in (
+            self.grp_conn,
+            self.grp_roi,
+            self.grp_exp,
+            self.grp_actions,
+            self.grp_video,
+        ):
+            col_left.addWidget(w)
+        col_left.addStretch()
+        for w in (
+            self.grp_exp_ext,
+            self.grp_trig,
+            self.grp_time,
+            self.grp_display,
+            self.grp_preset,
+        ):
+            col_right.addWidget(w)
+        col_right.addStretch()
+        cols.addLayout(col_left, stretch=1)
+        cols.addLayout(col_right, stretch=1)
+        panel_outer.addLayout(cols)
+
+        scroll.setWidget(panel)
+        scroll.setMinimumWidth(740)
+        scroll.setMaximumWidth(740)
+        root.addWidget(scroll, stretch=0)
+        root.addWidget(self.image_view, stretch=1)
 
         self.setCentralWidget(central)
         self.statusBar().showMessage("未连接")
@@ -669,9 +808,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.grp_roi.setEnabled(False)
 
-        self.grp_exp = QtWidgets.QGroupBox("曝光 / 放大器 / EMCCD 增益")
+        self.grp_exp = QtWidgets.QGroupBox("单帧 / 预览 · 曝光与增益")
         ex_l = QtWidgets.QGridLayout(self.grp_exp)
-        lb_e, self.sp_exp = _double_row("曝光 (s)", 1e-6, 3600.0, 0.05, 0.001, self._on_exposure)
+        lb_e, self.sp_exp = _double_row(
+            "预览曝光 (s)", 1e-6, 3600.0, 0.05, 0.001, self._on_exposure
+        )
         ex_l.addWidget(lb_e, 0, 0)
         ex_l.addWidget(self.sp_exp, 0, 1)
 
@@ -720,7 +861,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.grp_exp.setEnabled(False)
 
-        self.grp_trig = QtWidgets.QGroupBox("快门 / 触发")
+        self.grp_trig = QtWidgets.QGroupBox("快门 / 触发 / 采集模式")
         tr_l = QtWidgets.QGridLayout(self.grp_trig)
         self.cb_shutter = QtWidgets.QComboBox()
         self.cb_shutter.addItems(["open", "closed", "auto"])
@@ -744,31 +885,58 @@ class MainWindow(QtWidgets.QMainWindow):
         _no_combo_wheel(self.cb_acq_mode)
         self.cb_acq_mode.currentTextChanged.connect(self._on_acq_mode_changed)
         tr_l.addWidget(self.cb_acq_mode, 2, 1)
-        tr_l.addWidget(QtWidgets.QLabel("exp_ext RID"), 3, 0)
+        self.grp_trig.setEnabled(False)
+
+        self.grp_exp_ext = QtWidgets.QGroupBox("Kinetic · 外部触发 (exp_ext)")
+        ee_l = QtWidgets.QGridLayout(self.grp_exp_ext)
+        lb_ke, self.sp_kinetic_exp = _double_row(
+            "曝光 (s)", 1e-6, 3600.0, 0.001, 0.0001, self._on_kinetic_exposure
+        )
+        self.sp_kinetic_exp.setToolTip(
+            "写入 Andor 的曝光时间；exp_ext 开始前会再次 set_exposure。"
+            "外部触发 kinetic 下每帧曝光由此决定。"
+        )
+        self.btn_apply_kinetic_exp = QtWidgets.QPushButton("写入相机")
+        self.btn_apply_kinetic_exp.setToolTip("将上方 Kinetic 曝光立即写入相机")
+        self.btn_apply_kinetic_exp.clicked.connect(self._apply_kinetic_exposure_to_camera)
+        row_ke = QtWidgets.QHBoxLayout()
+        row_ke.addWidget(self.sp_kinetic_exp, stretch=1)
+        row_ke.addWidget(self.btn_apply_kinetic_exp)
+        wrap_ke = QtWidgets.QWidget()
+        wrap_ke.setLayout(row_ke)
+        ee_l.addWidget(lb_ke, 0, 0)
+        ee_l.addWidget(wrap_ke, 0, 1)
+        ee_l.addWidget(QtWidgets.QLabel("RID"), 1, 0)
         self.ed_exp_ext_rid = QtWidgets.QLineEdit()
-        self.ed_exp_ext_rid.setPlaceholderText("如 10657")
+        self.ed_exp_ext_rid.setPlaceholderText("如 05220100")
         self.ed_exp_ext_rid.textChanged.connect(self._update_exp_ext_dir_label)
-        tr_l.addWidget(self.ed_exp_ext_rid, 3, 1)
-        self.lbl_exp_ext_dir = QtWidgets.QLabel()
-        self.lbl_exp_ext_dir.setWordWrap(True)
-        self.lbl_exp_ext_dir.setStyleSheet("color: gray; font-size: 9pt;")
-        self.lbl_exp_ext_dir.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        tr_l.addWidget(self.lbl_exp_ext_dir, 6, 0, 1, 2)
-        self._update_exp_ext_dir_label()
-        tr_l.addWidget(QtWidgets.QLabel("Kinetic 帧数 N"), 4, 0)
+        ee_l.addWidget(self.ed_exp_ext_rid, 1, 1)
+        ee_l.addWidget(QtWidgets.QLabel("帧数 N"), 2, 0)
         self.sp_exp_ext_nshots = QtWidgets.QSpinBox()
         self.sp_exp_ext_nshots.setRange(1, 1_000_000)
         self.sp_exp_ext_nshots.setValue(100)
         self.sp_exp_ext_nshots.setToolTip(
             "Kinetic 序列总帧数；外部触发 ext 下需恰好 N 次 TTL，"
-            "采满后一次性从相机缓冲读出（非逐帧 snap）。"
+            "采满后一次性从相机缓冲读出。"
         )
-        tr_l.addWidget(self.sp_exp_ext_nshots, 4, 1)
-        self.btn_exp_ext = QtWidgets.QPushButton("exp_ext：开始采集")
+        ee_l.addWidget(self.sp_exp_ext_nshots, 2, 1)
+        self.btn_exp_ext = QtWidgets.QPushButton("开始 exp_ext 采集")
         self.btn_exp_ext.setCheckable(True)
         self.btn_exp_ext.toggled.connect(self._toggle_exp_ext)
-        tr_l.addWidget(self.btn_exp_ext, 5, 0, 1, 2)
-        self.grp_trig.setEnabled(False)
+        ee_l.addWidget(self.btn_exp_ext, 3, 0, 1, 2)
+        self.lbl_exp_ext_dir = QtWidgets.QLabel()
+        self.lbl_exp_ext_dir.setWordWrap(True)
+        self.lbl_exp_ext_dir.setStyleSheet("color: #6b7c93; font-size: 9pt;")
+        self.lbl_exp_ext_dir.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        ee_l.addWidget(self.lbl_exp_ext_dir, 4, 0, 1, 2)
+        self._update_exp_ext_dir_label()
+        ee_tip = QtWidgets.QLabel(
+            "须：触发 ext + 采集 kinetic。先点「开始采集」，终端出现等待 N 次触发后再跑 Artiq TTL。"
+        )
+        ee_tip.setWordWrap(True)
+        ee_tip.setStyleSheet("color: #6b7c93; font-size: 9pt;")
+        ee_l.addWidget(ee_tip, 5, 0, 1, 2)
+        self.grp_exp_ext.setEnabled(False)
 
         self.grp_time = QtWidgets.QGroupBox("时间信息（只读）")
         tl = QtWidgets.QGridLayout(self.grp_time)
@@ -878,6 +1046,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.grp_roi,
             self.grp_exp,
             self.grp_trig,
+            self.grp_exp_ext,
             self.grp_time,
             self.grp_actions,
             self.grp_video,
@@ -1197,20 +1366,52 @@ class MainWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
 
+    def _kinetic_exposure_s(self) -> float:
+        return float(self.sp_kinetic_exp.value())
+
+    def _apply_kinetic_exposure_to_camera(self) -> None:
+        if self.cam is None or self._camera_busy_by_exp_ext():
+            return
+        try:
+            exp = self._kinetic_exposure_s()
+            self.cam.set_exposure(exp)
+            self._refresh_times()
+            self.statusBar().showMessage(f"Kinetic 曝光已写入相机: {exp} s", 4000)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Kinetic 曝光", str(e))
+
+    def _on_kinetic_exposure(self, v: float) -> None:
+        if self.cam is None or self._camera_busy_by_exp_ext():
+            return
+        if not self._is_kinetic_acq():
+            return
+        try:
+            self.cam.set_exposure(float(v))
+            self._refresh_times()
+        except Exception as e:
+            self.statusBar().showMessage(str(e))
+
     def _update_acq_mode_ui(self) -> None:
         kinetic = self._is_kinetic_acq()
+        ext = self._is_ext_trigger()
         running_ext = self._exp_ext_running()
         self.btn_video.setEnabled(not kinetic and not running_ext)
         self.btn_snap.setEnabled(not running_ext)
-        self.btn_exp_ext.setEnabled(kinetic and not running_ext)
-        self.sp_exp_ext_nshots.setEnabled(kinetic and not running_ext)
-        self.ed_exp_ext_rid.setEnabled(kinetic and not running_ext)
+        exp_ext_ok = kinetic and ext and not running_ext
+        self.btn_exp_ext.setEnabled(exp_ext_ok)
+        self.sp_exp_ext_nshots.setEnabled(exp_ext_ok)
+        self.ed_exp_ext_rid.setEnabled(exp_ext_ok)
+        kin_exp_ok = kinetic and not running_ext and self.cam is not None
+        self.sp_kinetic_exp.setEnabled(kin_exp_ok)
+        self.btn_apply_kinetic_exp.setEnabled(kin_exp_ok)
         if kinetic:
             self.btn_video.setToolTip("Kinetic 模式下请用 exp_ext，不可用视频预览")
         else:
             self.btn_video.setToolTip("")
         if not kinetic:
-            self.btn_exp_ext.setToolTip("请将「采集」设为 kinetic 以使用 exp_ext")
+            self.btn_exp_ext.setToolTip("请将「采集」设为 kinetic")
+        elif not ext:
+            self.btn_exp_ext.setToolTip("请将「触发」设为 ext")
         else:
             self.btn_exp_ext.setToolTip("")
 
@@ -1272,7 +1473,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _exp_ext_ui_reset(self) -> None:
         self.btn_exp_ext.blockSignals(True)
         self.btn_exp_ext.setChecked(False)
-        self.btn_exp_ext.setText("exp_ext：开始采集")
+        self.btn_exp_ext.setText("开始 exp_ext 采集")
         self.btn_exp_ext.setEnabled(True)
         self.btn_exp_ext.blockSignals(False)
         self._set_exp_ext_running(False)
@@ -1280,6 +1481,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _set_exp_ext_running(self, running: bool) -> None:
         self.ed_exp_ext_rid.setEnabled(not running)
         self.sp_exp_ext_nshots.setEnabled(not running)
+        self.sp_kinetic_exp.setEnabled(not running)
+        self.btn_apply_kinetic_exp.setEnabled(not running)
         self.cb_trigger_src.setEnabled(not running)
         self.cb_acq_mode.setEnabled(not running)
         for w in (
@@ -1294,6 +1497,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.btn_snap.setEnabled(False)
             self.btn_video.setEnabled(False)
             self.btn_exp_ext.setEnabled(True)
+            self.sp_kinetic_exp.setEnabled(False)
+            self.btn_apply_kinetic_exp.setEnabled(False)
+            self.ed_exp_ext_rid.setEnabled(False)
+            self.sp_exp_ext_nshots.setEnabled(False)
         else:
             self._update_acq_mode_ui()
 
@@ -1314,6 +1521,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_exp_ext.blockSignals(True)
         self.btn_exp_ext.setChecked(False)
         self.btn_exp_ext.setText("正在结束并保存…")
+        self.btn_exp_ext.setEnabled(False)
         self.btn_exp_ext.setEnabled(False)
         self.btn_exp_ext.blockSignals(False)
         self.statusBar().showMessage(
@@ -1389,7 +1597,7 @@ class MainWindow(QtWidgets.QMainWindow):
             roi_getter=self._roi_tuple,
             trigger_getter=lambda: "ext",
             shutter_getter=lambda: self.cb_shutter.currentText(),
-            exposure_getter=lambda: float(self.sp_exp.value()),
+            exposure_getter=self._kinetic_exposure_s,
             parent=self,
         )
         th.stack_saved.connect(self._on_exp_ext_stack_saved)
@@ -1397,11 +1605,12 @@ class MainWindow(QtWidgets.QMainWindow):
         th.finished.connect(self._on_exp_ext_thread_finished)
         self._exp_ext_thread = th
         self._set_exp_ext_running(True)
-        self.btn_exp_ext.setText("exp_ext：提前结束")
+        self._apply_kinetic_exposure_to_camera()
+        self.btn_exp_ext.setText("提前结束 exp_ext")
         th.start()
+        exp_s = self._kinetic_exposure_s()
         self.statusBar().showMessage(
-            f"Kinetic 采集中：需 {n_shots} 次外部触发，采满后一次性读出 → {out_dir}；"
-            f"此期间界面已锁定相机相关控件",
+            f"Kinetic 采集中：曝光 {exp_s} s，需 {n_shots} 次外部触发 → {out_dir}",
             15000,
         )
 
@@ -1484,6 +1693,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self._restore_live_preview_mode()
             self._update_acq_mode_ui()
             self.cam.set_exposure(float(self.sp_exp.value()))
+            self.sp_kinetic_exp.blockSignals(True)
+            self.sp_kinetic_exp.setValue(float(self.sp_exp.value()))
+            self.sp_kinetic_exp.blockSignals(False)
+            if self._is_kinetic_acq():
+                self._apply_kinetic_exposure_to_camera()
             self._sync_roi_limits()
             self._apply_roi()
             self._populate_amp_modes()
@@ -1604,6 +1818,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.btn_video.isChecked():
             self._stop_video()
         self._schedule_restore_live_preview()
+        self._update_acq_mode_ui()
 
     def _on_acq_mode_changed(self, _mode: str) -> None:
         if self._ui_loading_preset:
@@ -1614,6 +1829,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._stop_video()
         self._schedule_restore_live_preview()
         self._update_acq_mode_ui()
+        if self.cam is not None and self._is_kinetic_acq():
+            self._apply_kinetic_exposure_to_camera()
 
     def _refresh_times(self) -> None:
         if self.cam is None or self._camera_busy_by_exp_ext():
@@ -1726,6 +1943,7 @@ class MainWindow(QtWidgets.QMainWindow):
             },
             "acquisition": {
                 "exposure_s": float(self.sp_exp.value()),
+                "kinetic_exposure_s": float(self.sp_kinetic_exp.value()),
                 "amp_mode": amp,
                 "em_gain": int(self.sp_em.value()),
                 "em_advanced": bool(self.cb_em_advanced.isChecked()),
@@ -1797,7 +2015,12 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             self.cam.set_exposure(float(self.sp_exp.value()))
         except Exception as e:
-            errs.append(f"曝光: {e}")
+            errs.append(f"预览曝光: {e}")
+        if self._is_kinetic_acq():
+            try:
+                self.cam.set_exposure(self._kinetic_exposure_s())
+            except Exception as e:
+                errs.append(f"Kinetic 曝光: {e}")
         try:
             self._sync_roi_limits()
             self._apply_roi()
@@ -1877,6 +2100,15 @@ class MainWindow(QtWidgets.QMainWindow):
             _safe_float(acq.get("exposure_s"), float(self.sp_exp.value()))
         )
         self.sp_exp.blockSignals(False)
+
+        self.sp_kinetic_exp.blockSignals(True)
+        self.sp_kinetic_exp.setValue(
+            _safe_float(
+                acq.get("kinetic_exposure_s"),
+                _safe_float(acq.get("exposure_s"), float(self.sp_kinetic_exp.value())),
+            )
+        )
+        self.sp_kinetic_exp.blockSignals(False)
 
         self.sp_em.blockSignals(True)
         self.sp_em.setValue(_safe_int(acq.get("em_gain"), self.sp_em.value()))
