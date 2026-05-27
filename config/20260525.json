@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "connection": {
+    "dll_dir": "",
+    "camera_idx": 0,
+    "temperature_c": -70.0,
+    "fan": "full"
+  },
+  "roi": {
+    "hstart": 462,
+    "hend": 577,
+    "vstart": 524,
+    "vend": 548,
+    "hbin": 1,
+    "vbin": 1
+  },
+  "acquisition": {
+    "exposure_s": 0.017,
+    "kinetic_exposure_s": 0.02,
+    "amp_mode": null,
+    "em_gain": 289,
+    "em_advanced": true,
+    "shutter": "open",
+    "trigger_src": "ext",
+    "acq_mode": "kinetic",
+    "trigger": "ext"
+  },
+  "video": {
+    "interval_ms": 50
+  },
+  "display": {
+    "auto_levels": false,
+    "level_black": 1370.0,
+    "level_white": 1941.0,
+    "gamma": 1.0
+  }
+}
